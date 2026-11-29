@@ -1,0 +1,7 @@
+{
+  "_comment": "Wallets to copy. Replace the examples with wallets you vetted with `npm run replay -- <address>`. label is just for logs.",
+  "wallets": [
+    { "address": "REPLACE_WITH_WALLET_ADDRESS_1", "label": "example-1", "enabled": false },
+    { "address": "REPLACE_WITH_WALLET_ADDRESS_2", "label": "example-2", "enabled": false }
+  ]
+}

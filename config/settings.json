@@ -1,0 +1,49 @@
+{
+  "_comment": "All amounts in SOL unless noted. See README for what each knob does.",
+  "trading": {
+    "positionSizeSol": 0.05,
+    "maxPositionSizeSol": 0.1,
+    "maxOpenPositions": 3,
+    "minWalletBuySol": 0.2,
+    "copySells": true
+  },
+  "filters": {
+    "requireMintAuthorityRevoked": true,
+    "requireFreezeAuthorityRevoked": true,
+    "minLiquidityUsd": 10000,
+    "maxTopHolderPct": 20,
+    "maxTop10HolderPct": 50,
+    "minTokenAgeMinutes": 5,
+    "maxTokenAgeHours": 168,
+    "maxPriceImpactPct": 5,
+    "allowUnknownLiquidity": false,
+    "allowUnknownAge": false,
+    "allowUnknownHolders": false,
+    "blacklistMints": []
+  },
+  "risk": {
+    "dailyLossCapSol": 0.2,
+    "cooldownSecondsPerMint": 1800,
+    "cooldownSecondsAfterLoss": 300
+  },
+  "exits": {
+    "takeProfitPct": 50,
+    "stopLossPct": 25,
+    "timeStopMinutes": 30,
+    "followWalletSell": true,
+    "pollSeconds": 10
+  },
+  "paper": {
+    "simulatedLatencyMs": 1500,
+    "extraSlippageBps": 100,
+    "networkFeeSol": 0.000105,
+    "startingBalanceSol": 1
+  },
+  "live": {
+    "slippageBps": 300,
+    "priorityFeeLamports": 0,
+    "useJito": false,
+    "jitoTipLamports": 0,
+    "jitoUrl": "https://mainnet.block-engine.jito.wtf/api/v1/transactions"
+  }
+}

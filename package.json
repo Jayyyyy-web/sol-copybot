@@ -1,0 +1,28 @@
+{
+  "name": "sol-copybot",
+  "version": "0.1.0",
+  "description": "Free-tier Solana memecoin copy-trade bot (paper trading by default)",
+  "license": "MIT",
+  "private": true,
+  "main": "dist/src/index.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node dist/src/index.js",
+    "paper": "node dist/src/index.js",
+    "live": "node dist/src/index.js --live",
+    "report": "node dist/src/report.js",
+    "replay": "node dist/src/replay.js",
+    "find-wallets": "node dist/src/findWallets.js",
+    "test": "tsc -p . && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.98.4",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
