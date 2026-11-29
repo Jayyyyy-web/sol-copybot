@@ -1,5 +1,6 @@
-import { Connection } from "@solana/web3.js";
-import { env, loadSettings, loadWallets, resolveMode } from "./config";
+import { env, loadSettings, loadWallets, redactUrl, resolveMode, tuning } from "./config";
+import { TtlLru } from "./cache";
+import { rpc, usageLine } from "./rpcPool";
 import { SOL_MINT } from "./constants";
 import { Executor, LiveExecutor, PaperExecutor, quoteSolValue } from "./executor";
 import { decideExit, ExitReason, Position } from "./exits";
@@ -7,7 +8,7 @@ import { evaluateFilters } from "./filters";
 import { getPrices, ourPriceImpactPct } from "./jupiter";
 import { RiskManager } from "./risk";
 import { logRow } from "./store";
-import { gatherFacts } from "./tokenInfo";
+import { addHolderFacts, caches, gatherFacts } from "./tokenInfo";
 import { Detection, WalletWatcher } from "./watcher";
 import { printReport } from "./report";
 
@@ -20,8 +21,12 @@ async function main() {
     console.error("No enabled wallets in config/wallets.json. Add some (see README: finding wallets).");
     process.exit(1);
   }
-  // disableRetryOnRateLimit: fail fast on free-tier 429s; our own code retries where it matters
-  const conn = new Connection(env.rpcUrl, { wsEndpoint: env.wsUrl, commitment: "confirmed", disableRetryOnRateLimit: true });
+  // All HTTP RPC goes through the pool: failover to backups + a per-method credit counter.
+  // disableRetryOnRateLimit: fail fast on free-tier 429s; the pool moves on to the next endpoint.
+  const pool = rpc();
+  const conn = pool.connection();
+  // mint -> recent "failed filters" decision, so repeat buys of a rejected token cost no RPC calls
+  const rejected = new TtlLru<string, string>(tuning.cacheMaxMints, tuning.rejectTtlMs);
   const exec: Executor = mode === "live" ? new LiveExecutor(conn, settings) : new PaperExecutor(settings);
   const risk = new RiskManager(settings);
   const positions = new Map<string, Position>();
@@ -33,7 +38,10 @@ async function main() {
   await refreshSolUsd();
   setInterval(refreshSolUsd, 60_000);
 
-  console.log(`\n=== sol-copybot | mode: ${mode.toUpperCase()} | wallets: ${wallets.length} | rpc: ${env.rpcUrl.replace(/api-key=[^&]+/, "api-key=***")} ===\n`);
+  console.log(`\n=== sol-copybot | mode: ${mode.toUpperCase()} | wallets: ${wallets.length} ===`);
+  console.log(`rpc (in failover order): ${env.rpcUrls.map(redactUrl).join("  →  ")}`);
+  console.log(`ws  (in failover order): ${env.wsUrls.map(redactUrl).join("  →  ")}`);
+  console.log(`credit savers: reconcile ${tuning.reconcileMs / 1000}s (${tuning.reconcileOpenMs / 1000}s with open position), slot poll ${tuning.slotPollMs ? tuning.slotPollMs / 1000 + "s" : "off"}, log prefilter ${tuning.prefilterLogs ? "on" : "off"}, lazy holder check ${tuning.lazyHolderCheck ? "on" : "off"}, Jupiter authority check ${tuning.freeAuthorityCheck ? "on" : "off"}\n`);
 
   async function close(p: Position, reason: ExitReason, exitSig?: string) {
     if (!positions.has(p.mint) || pending.has(`sell:${p.mint}`)) return;
@@ -82,6 +90,8 @@ async function main() {
     const sizeInSol = ev.quoteMint === SOL_MINT ? ev.quoteAmount : solUsd ? ev.quoteAmount / solUsd : 0;
     if (sizeInSol < settings.trading.minWalletBuySol) { logRow("detections", { ...base, action: "skip", reason: `wallet buy ${sizeInSol.toFixed(3)} SOL < min` }); return; }
     if (pending.has(ev.mint)) { logRow("detections", { ...base, action: "skip", reason: "already evaluating this mint" }); return; }
+    const prior = rejected.get(ev.mint);
+    if (prior !== undefined) { logRow("detections", { ...base, action: "skip", reason: `recently rejected: ${prior}` }); return; }
     const r = risk.check(ev.mint, positions.size + [...pending].filter((x) => !x.startsWith("sell:")).length, positions.has(ev.mint));
     if (!r.ok) { console.log(`[skip] ${r.reason}`); logRow("detections", { ...base, action: "skip", reason: r.reason }); return; }
 
@@ -93,9 +103,17 @@ async function main() {
         gatherFacts(conn, ev.mint),
       ]);
       facts.priceImpactPct = impact;
+      let f = evaluateFilters(facts, settings.filters);
+      if (f.pass === false && tuning.lazyHolderCheck && facts.topHolderPct === undefined) {
+        // only the (missing) holder check failed? then it's worth the 2 RPC calls to find out
+        const rest = evaluateFilters(facts, { ...settings.filters, allowUnknownHolders: true });
+        if (rest.pass) { await addHolderFacts(conn, facts); f = evaluateFilters(facts, settings.filters); }
+        else f = rest; // failed on cheap checks already; holder check skipped (saves 2 credits)
+      }
       const checkMs = Date.now() - t0;
-      const f = evaluateFilters(facts, settings.filters);
       if (!f.pass) {
+        const hard = f.reasons.some((x) => /NOT revoked|blacklisted/.test(x));
+        rejected.set(ev.mint, f.reasons.join("; "), hard ? tuning.hardRejectTtlMs : tuning.rejectTtlMs);
         console.log(`[skip] filters (${checkMs}ms): ${f.reasons.join("; ")}`);
         logRow("detections", { ...base, action: "skip", reason: f.reasons.join("; ") });
         return;
@@ -113,7 +131,8 @@ async function main() {
     }
   }
 
-  const watcher = new WalletWatcher(conn, wallets, (d) => void onDetect(d), 0);
+  const hasOpen = (wallet: string) => [...positions.values()].some((p) => p.wallet === wallet);
+  const watcher = new WalletWatcher(pool, wallets, (d) => void onDetect(d), 0, hasOpen);
   await watcher.start();
 
   // exit monitor
@@ -132,14 +151,28 @@ async function main() {
   setInterval(() => {
     const s = [...lat].sort((a, b) => a - b);
     const pct = (q: number) => (s.length ? s[Math.min(s.length - 1, Math.floor(q * s.length))] : NaN);
-    console.log(`[status] open ${positions.size} | live swaps ${s.length} | ws ${watcher.stats.notified} backfilled ${watcher.stats.backfilled} fetch-fail ${watcher.stats.fetchFailed} | lag p50 ${pct(0.5)}ms p90 ${pct(0.9)}ms | realized today ${risk.realizedTodaySol.toFixed(4)} SOL`);
+    const st = watcher.stats;
+    console.log(`[status] open ${positions.size} | live swaps ${s.length} | ws fetched ${st.notified} prefiltered ${st.prefiltered} backfilled ${st.backfilled} missed ${st.missedNotFetched} fetch-fail ${st.fetchFailed} | lag p50 ${pct(0.5)}ms p90 ${pct(0.9)}ms | cache hits ${caches.mintInfo.hits + caches.holders.hits + caches.audit.hits + rejected.hits} | realized today ${risk.realizedTodaySol.toFixed(4)} SOL`);
+    logUsage();
   }, 60_000);
+
+  const sessionId = new Date(pool.startedAt).toISOString();
+  function logUsage() {
+    const u = pool.snapshot();
+    console.log(usageLine(u));
+    logRow("rpc_usage", {
+      at: new Date().toISOString(), session: sessionId, uptime_sec: u.uptimeSec, calls: u.calls, helius_credits: u.heliusCredits,
+      ws_bytes: u.wsBytes, failovers: u.failovers, active_http: u.activeHttp, active_ws: u.activeWs,
+      by_method: JSON.stringify(u.byMethod), by_endpoint: JSON.stringify(u.byEndpoint),
+    });
+  }
 
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
     console.log("\nShutting down…");
     await watcher.stop();
+    logUsage();
     for (let i = 0; i < 30 && pending.size > 0; i++) await new Promise((r) => setTimeout(r, 500)); // let in-flight fills finish
     if (mode === "paper") for (const p of [...positions.values()]) await close(p, "shutdown");
     else if (positions.size) console.warn(`[live] ${positions.size} open position(s) left in wallet — manage them manually.`);
