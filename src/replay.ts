@@ -11,6 +11,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { env } from "./config";
 import { SOL_MINT } from "./constants";
 import { parseSwap, SwapEvent } from "./parser";
+import { fetchParsedTx } from "./rpcTx";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const arg = (k: string, d: string) => (process.argv.find((a) => a.startsWith(`--${k}=`)) || `=${d}`).split("=")[1];
@@ -46,6 +47,7 @@ async function main() {
   const limit = Number(arg("limit", "300"));
   const penalty = Number(arg("penalty", "3")) / 100;
   const delayMs = Number(arg("delay", "120"));
+  const rpcUrl = arg("rpc", env.rpcUrl); // e.g. --rpc=https://solana-rpc.publicnode.com (free, faster history)
   const conn = new Connection(env.rpcUrl, "confirmed");
 
   const sigs: string[] = [];
@@ -62,8 +64,8 @@ async function main() {
   for (let i = 0; i < sigs.length; i++) {
     for (let a = 0; a < 4; a++) {
       try {
-        const tx = await conn.getParsedTransaction(sigs[i], { maxSupportedTransactionVersion: 0 });
-        if (tx) { const ev = parseSwap(tx as never, wallet); if (ev) events.push(ev); }
+        const tx = await fetchParsedTx(rpcUrl, sigs[i]);
+        if (tx) { const ev = parseSwap(tx, wallet); if (ev) events.push(ev); }
         break;
       } catch { await sleep(1000 * (a + 1)); }
     }
