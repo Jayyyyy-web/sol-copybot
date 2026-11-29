@@ -45,7 +45,7 @@ Sniping new launches is a millisecond race won by paid infrastructure: staked RP
 wallets.json ──► websocket logsSubscribe(mentions: wallet)   (WATCH_MODE=poll → getSignaturesForAddress)
                     │
                     ▼
-            getParsedTransaction ──► parser.ts: pre/post SOL + token balances → BUY/SELL, mint, size, venue
+   logs show a swap program? ──► getTransaction (jsonParsed) ──► parser.ts: pre/post SOL + token balances → BUY/SELL, mint, size, venue
                     │
      BUY ───► risk.ts (max position, max open, daily loss cap, cooldowns)
                     │
@@ -88,7 +88,65 @@ Every detection logs **latency**: `notify_lag_ms` (block time → websocket noti
 | | networkFeeSol | 0.000105 | base + small priority fee per tx |
 | live | slippageBps, priorityFeeLamports, useJito, jitoTipLamports | 300, 0, false, 0 | all extras off by default |
 
-`.env` keys: `RPC_URL`, `WS_URL`, `JUPITER_API` (default `https://lite-api.jup.ag`, free), `MODE`, `DATA_DIR`, `WATCH_MODE=ws|poll`, `POLL_MS` (poll interval, default 2000), `BACKFILL_MS` (re-check recent signatures to catch dropped websocket messages, default 30000, 0 = off), `FACTS_TIMEOUT_MS` (time budget for filter lookups, default 2500), `WALLETS_FILE`, `SETTINGS_FILE`.
+`.env` keys: `RPC_URL`, `WS_URL`, `RPC_URL_BACKUP`, `WS_URL_BACKUP` (and `_2`), `RPC_URLS` / `WS_URLS`, `JUPITER_API` (default `https://lite-api.jup.ag`, free), `MODE`, `DATA_DIR`, `WATCH_MODE=ws|poll`, `POLL_MS` (poll interval, default 2000), `FACTS_TIMEOUT_MS` (time budget for filter lookups, default 2500), `WALLETS_FILE`, `SETTINGS_FILE`, plus the credit-saver and failover knobs below. Every one is optional and documented in `.env.example`.
+
+## Saving Helius credits
+
+Helius free = **1,000,000 credits/month**. Every standard RPC call costs 1 credit (`getTransaction`, `getSignaturesForAddress`, `getSlot`, `getAccountInfo`, `getTokenLargestAccounts`, `getMultipleAccounts`...); `getProgramAccounts` and DAS calls cost 10; websockets cost 2 credits per 0.1 MB streamed ([Helius credits docs](https://www.helius.dev/docs/billing/credits)). Jupiter and DexScreener are free and don't touch Helius.
+
+What the bot does to stay inside the free tier (all configurable, defaults in brackets):
+
+| Saver | What it does |
+|---|---|
+| `SLOT_POLL_MS` [60000] | `getSlot` is only used for the slot-lag stat. It used to run every 2 s (1,800 credits/hour on its own). Now once a minute, with the slot estimated in between. `0` = off. |
+| `RECONCILE_MS` [300000] / `RECONCILE_OPEN_MS` [60000] / `RECONCILE_AFTER_GAP` [true] | The "did the websocket miss anything?" re-check runs every 5 min, every 60 s only while you hold a position copied from that wallet (a missed SELL matters), and once right after a websocket reconnect. It used to run every 30 s. Missed txs are only fetched while you hold a position from that wallet (a missed buy is too late to copy anyway). |
+| `PREFILTER_LOGS` [true] | The websocket already sends the tx's program logs. If they only show transfers / token-account housekeeping / fees, the tx can't be a swap and isn't fetched. |
+| one `getTransaction` | Raw `getTransaction` (jsonParsed, version-1 aware) instead of web3.js, which rejected newer tx versions and retried up to 10 times per tx. |
+| `FREE_AUTHORITY_CHECK` [true] | Mint/freeze authority come from Jupiter's free token audit; `getAccountInfo` only when Jupiter doesn't know the token. |
+| `LAZY_HOLDER_CHECK` [true] | The holder check (2 calls) runs only when every other filter already passed. |
+| caches (`MINT_INFO_TTL_MS`, `HOLDERS_TTL_MS`, `FACTS_TTL_MS`, `CACHE_MAX_MINTS`) | Per-mint LRU caches: authorities 1 h, holders 5 min, other facts 1 min. |
+| `REJECT_TTL_MS` [300000] / `HARD_REJECT_TTL_MS` [3600000] | If a token failed the filters, repeat buys of it by the wallet are skipped with zero calls for 5 min (1 h if the mint/freeze authority is live). |
+| `trading.minWalletBuySol` [0.2] in settings.json | The wallet's tiny/dust buys are skipped before any filter call. |
+
+Every minute the bot prints a usage line, and `npm run report` shows the same from `data/rpc_usage.csv`:
+
+```
+[rpc] 33 calls (130/h: getSlot 59, getTransaction 55, getSignaturesForAddress 16) | est Helius credits 130/h ≈ 3120/day → 1000k lasts ~320 days | ws 0.04 MB | http mainnet.helius-rpc.com ws mainnet.helius-rpc.com | failovers 0
+```
+
+Measured on 29 Nov 2026, following one busy wallet for 15 minutes side by side with the previous version: **old ≈ 6,000 calls/hour** (getSlot every 2 s, plus version-1 transactions that web3.js couldn't read being retried 10× on arrival and again every 30 s), **new ≈ 130–160 calls/hour**, with every one of the wallet's swaps still detected live over the websocket (1–3 s lag).
+
+The estimate counts only calls sent to a Helius URL (calls served by a backup cost Helius nothing). Compare it with the usage graph on your Helius dashboard now and then.
+
+## Backup RPC (automatic failover)
+
+List up to three endpoints in `.env`. HTTP calls always go to the first endpoint that isn't backing off, so when the primary recovers the bot goes back to it by itself.
+
+- **429 / timeouts / 5xx / connection errors** → that endpoint backs off 60 s (doubling, max 15 min) and the call is retried on the next one immediately.
+- **Out of credits / key refused** (401/403, "max usage", "credits") → backs off 30 min.
+- **A method one endpoint refuses** (e.g. the public RPC blocks `getTokenLargestAccounts`) → only that method skips that endpoint.
+- **Websocket**: errors, closes, unanswered pings, an unanswered `logsSubscribe`, or 2 reconciles in a row that find txs the socket never delivered → reconnect to the next websocket, then reconcile once to cover the gap. On a backup it tries the primary again every 10 min.
+- `https://api.mainnet-beta.solana.com` is always the last resort (set `RPC_PUBLIC_FALLBACK=false` to drop it).
+
+### Recommended free backup: Alchemy
+
+Free plan: 30M compute units/month, 15 requests/s, no card, Solana HTTP + websocket (`logsSubscribe`) and every method this bot uses ([pricing](https://www.alchemy.com/pricing), [CU costs](https://www.alchemy.com/docs/reference/compute-unit-costs)). `getTransaction` costs 40 CU, so 30M CU ≈ 750k transaction fetches a month, far more than a backup needs. Websockets are billed per byte (0.0002 CU/byte).
+
+1. Sign up at https://dashboard.alchemy.com/signup (free).
+2. **Create new app** → chain **Solana** → network **Mainnet**.
+3. Copy the API key and add to `.env`:
+   ```
+   RPC_URL_BACKUP=https://solana-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY
+   WS_URL_BACKUP=wss://solana-mainnet.streaming.alchemy.com/v2/YOUR_ALCHEMY_KEY
+   ```
+   (In Asia, the Tokyo websocket `wss://solana-mainnet-tyo.streaming.alchemy.com/v2/YOUR_ALCHEMY_KEY` is closer.)
+4. Restart the bot. The startup lines show the failover order.
+
+### Optional second backup: Chainstack Developer
+
+Free: 3M request units/month, Solana mainnet 5 requests/s, websockets included ([pricing](https://chainstack.com/pricing/), [limits](https://docs.chainstack.com/docs/limits)). It doesn't serve `getTokenLargestAccounts` on free nodes; the bot routes that one call elsewhere automatically. Sign up at https://console.chainstack.com, create a project, **Join network** → Solana Mainnet → Global node, then copy the HTTPS and WSS endpoints into `RPC_URL_BACKUP_2` / `WS_URL_BACKUP_2`.
+
+Others checked (29 Nov 2026): QuickNode's free plan is now a one-month trial (10M credits); dRPC's keyless free tier returns "chain is not available on free plan" for Solana; Ankr's public Solana endpoint needs a paid key; Syndica retired its self-serve RPC in Feb 2026; Shyft free has unlimited credits at 10 req/s but serves no holder lookups (0 index req/s); PublicNode (`solana-rpc.publicnode.com`) works keyless for HTTP but blocks `getTokenLargestAccounts` and didn't answer `logsSubscribe` in our test.
 
 ## Finding wallets to follow
 
@@ -124,7 +182,7 @@ Paper runs against two very active public pump.fun/PumpSwap traders, running fro
 | slot lag at detection | 0 slots | 2–4 slots |
 | filter checks (parallel, capped) | ~1.2 s | |
 
-The websocket dropped a few messages; the 30 s backfill picked them up (too late to copy a buy, still fine for following a sell). A free Helius key should be somewhat faster and won't 429 as much.
+The websocket dropped a few messages; the reconcile picked them up (too late to copy a buy, still fine for following a sell). A free Helius key should be somewhat faster and won't 429 as much.
 
 ## Honest limitations
 

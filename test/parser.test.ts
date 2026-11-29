@@ -50,3 +50,14 @@ test("pairs buys and sells into FIFO round trips", () => {
   assert.ok(Math.abs(trips[0].sellSol - 0.75) < 1e-9);
   assert.ok(Math.abs(open.get(MEME)!.tokens - 500_000) < 1e-6);
 });
+
+test("handles relayed (version-1 style) txs where the wallet is not the fee payer", () => {
+  const tx = pumpBuy();
+  const RELAYER = "Re1ayer111111111111111111111111111111111111";
+  tx.transaction.message.accountKeys = [{ pubkey: RELAYER, signer: true }, { pubkey: WALLET, signer: true }, { pubkey: "Poo1111111111111111111111111111111111111111" }];
+  tx.meta!.preBalances = [1_000_000_000, 5_000_000_000, 0];
+  tx.meta!.postBalances = [1_000_000_000 - 5000, 5_000_000_000 - 1_002_000_000, 0];
+  const ev = parseSwap(tx, WALLET)!;
+  assert.equal(ev.side, "buy");
+  assert.ok(Math.abs(ev.quoteAmount - 1.002) < 1e-9);
+});
