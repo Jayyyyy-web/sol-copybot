@@ -5,6 +5,7 @@ import { env } from "./config";
 /** Append-only CSV logs (always) + SQLite (if node:sqlite is available, Node >= 22.5). */
 export const CSV_COLUMNS: Record<string, string[]> = {
   detections: ["detected_at", "wallet", "label", "signature", "slot", "block_time", "side", "mint", "quote_amount", "dex", "via", "notify_lag_ms", "fetch_ms", "total_lag_ms", "slot_lag", "action", "reason"],
+  rpc_usage: ["at", "session", "uptime_sec", "calls", "helius_credits", "ws_bytes", "failovers", "active_http", "active_ws", "by_method", "by_endpoint"],
   trades: ["opened_at", "closed_at", "mode", "wallet", "mint", "dex", "entry_sol", "tokens", "exit_sol", "pnl_sol", "pnl_pct", "exit_reason", "entry_sig", "exit_sig", "hold_sec"],
 };
 

@@ -7,6 +7,7 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { env } from "./config";
 import { parseSwap } from "./parser";
+import { fetchParsedTx } from "./rpcTx";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const PROGRAMS = ["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"];
@@ -19,10 +20,11 @@ async function main() {
     const sigs = (await conn.getSignaturesForAddress(new PublicKey(prog), { limit: sample })).filter((s) => !s.err);
     for (const s of sigs) {
       try {
-        const tx = await conn.getParsedTransaction(s.signature, { maxSupportedTransactionVersion: 0 });
-        const signer = tx?.transaction.message.accountKeys.find((k) => k.signer)?.pubkey.toBase58();
+        const tx = await fetchParsedTx(env.rpcUrl, s.signature);
+        const k0 = tx?.transaction.message.accountKeys.find((k) => typeof k !== "string" && k.signer);
+        const signer = k0 && typeof k0 !== "string" ? String(k0.pubkey) : undefined;
         if (tx && signer) {
-          const ev = parseSwap(tx as never, signer);
+          const ev = parseSwap(tx, signer);
           if (ev) { const t = tally.get(signer) || { swaps: 0, sol: 0 }; t.swaps++; t.sol += ev.quoteAmount; tally.set(signer, t); }
         }
       } catch { await sleep(1000); }

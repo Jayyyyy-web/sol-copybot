@@ -4,6 +4,8 @@ import { Settings } from "./config";
 import { LAMPORTS_PER_SOL, SOL_MINT } from "./constants";
 import { getQuote, getSwapTx } from "./jupiter";
 import { parseSwap } from "./parser";
+import { fetchParsedTx } from "./rpcTx";
+import { env } from "./config";
 
 export interface Fill { tokensRaw: bigint; solAmount: number; signature: string; priceImpactPct?: number }
 
@@ -91,8 +93,8 @@ export class LiveExecutor implements Executor {
 
   private async actual(sig: string) {
     for (let i = 0; i < 10; i++) {
-      const tx = await this.conn.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
-      if (tx) return parseSwap(tx as never, this.kp.publicKey.toBase58());
+      const tx = await fetchParsedTx(env.rpcUrl, sig).catch(() => null);
+      if (tx) return parseSwap(tx, this.kp.publicKey.toBase58());
       await sleep(500);
     }
     return null;
