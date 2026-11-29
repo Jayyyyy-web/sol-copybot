@@ -94,16 +94,37 @@ Every detection logs **latency**: `notify_lag_ms` (block time → websocket noti
 
 Helius free = **1,000,000 credits/month**. Every standard RPC call costs 1 credit (`getTransaction`, `getSignaturesForAddress`, `getSlot`, `getAccountInfo`, `getTokenLargestAccounts`, `getMultipleAccounts`...); `getProgramAccounts` and DAS calls cost 10; websockets cost 2 credits per 0.1 MB streamed ([Helius credits docs](https://www.helius.dev/docs/billing/credits)). Jupiter and DexScreener are free and don't touch Helius.
 
-What the bot does to stay inside the free tier (all configurable, defaults in brackets):
+### Daily budget: use the whole month, not a fraction of it
+
+The free credits reset every month, so the bot is built to **spend** about 1M/month on speed instead of hoarding them. `HELIUS_DAILY_CREDIT_BUDGET` [30000] is a rolling 24 h budget (30k × 31 days = 930k). The bot keeps a per-minute credit count and picks a mode:
+
+| Mode | When | What changes |
+|---|---|---|
+| normal | under budget | everything at full speed (defaults below) |
+| saver | >85% of the 24 h budget used, or the last hour used >1.5× its hourly share | reconcile every 5 min (60 s with a position), slot poll ≥2 min, lazy holder check, slower fetch retries, missed txs fetched only with an open position |
+| strict | 24 h budget used up | only reconciles after a websocket gap or for wallets you hold a position from (every 2 min), no slot poll |
+
+Mode changes are logged (`[budget] normal → saver ...`) and the minute usage line ends with `budget normal: 12345/30000 last 24h`. Typical normal-mode use with 3 active wallets is about 800–1,000 credits/hour (≈20–25k/day). The Alchemy/Chainstack failover is unchanged; only Helius calls count against the budget.
+
+### What the extra credits buy
+
+| Knob [default] | What it does |
+|---|---|
+| `WS_COMMITMENT` [processed] | The websocket notifies at "processed" instead of "confirmed": about 0.6 s earlier (measured p50 609 ms, p90 806 ms). Repeated notifications are ignored. |
+| `FETCH_FIRST_DELAY_MS` [400] / `FETCH_RETRY_MS` [200] / `FETCH_MAX_MS` [4000] | `getTransaction` only serves confirmed txs, so after a processed ping the bot waits 400 ms, then retries every 200 ms for up to 4 s (was 300/600/900 ms… steps). |
+| `MAX_FETCH_ATTEMPTS` [3] | A signature that still can't be fetched after 3 rounds (e.g. a dropped tx) is given up for good. Nothing retries forever. |
+| `EXIT_POLL_MS` [5000] | Open positions are re-priced every 5 s instead of 10 s (Jupiter quotes, free; rounds never overlap). The wallets' median hold is ~30 s, so this matters. |
+| `RECONCILE_MS` [30000] / `RECONCILE_OPEN_MS` [15000] / `RECONCILE_AFTER_GAP` [true] | The "did the websocket miss anything?" re-check runs every 30 s per wallet (15 s while you hold a position from it) and after every reconnect. Everything missed is fetched and logged (missed sells still close positions). |
+| `SLOT_POLL_MS` [30000] | `getSlot` for the slot-lag stat only. `0` = off. |
+| `LAZY_HOLDER_CHECK` [false] | The holder check (2 calls) runs alongside the other filters, so it adds no time. `true` = only after every other filter passed (saver mode does this automatically). |
+
+### Credit savers that stay on
 
 | Saver | What it does |
 |---|---|
-| `SLOT_POLL_MS` [60000] | `getSlot` is only used for the slot-lag stat. It used to run every 2 s (1,800 credits/hour on its own). Now once a minute, with the slot estimated in between. `0` = off. |
-| `RECONCILE_MS` [300000] / `RECONCILE_OPEN_MS` [60000] / `RECONCILE_AFTER_GAP` [true] | The "did the websocket miss anything?" re-check runs every 5 min, every 60 s only while you hold a position copied from that wallet (a missed SELL matters), and once right after a websocket reconnect. It used to run every 30 s. Missed txs are only fetched while you hold a position from that wallet (a missed buy is too late to copy anyway). |
 | `PREFILTER_LOGS` [true] | The websocket already sends the tx's program logs. If they only show transfers / token-account housekeeping / fees, the tx can't be a swap and isn't fetched. |
 | one `getTransaction` | Raw `getTransaction` (jsonParsed, version-1 aware) instead of web3.js, which rejected newer tx versions and retried up to 10 times per tx. |
 | `FREE_AUTHORITY_CHECK` [true] | Mint/freeze authority come from Jupiter's free token audit; `getAccountInfo` only when Jupiter doesn't know the token. |
-| `LAZY_HOLDER_CHECK` [true] | The holder check (2 calls) runs only when every other filter already passed. |
 | caches (`MINT_INFO_TTL_MS`, `HOLDERS_TTL_MS`, `FACTS_TTL_MS`, `CACHE_MAX_MINTS`) | Per-mint LRU caches: authorities 1 h, holders 5 min, other facts 1 min. |
 | `REJECT_TTL_MS` [300000] / `HARD_REJECT_TTL_MS` [3600000] | If a token failed the filters, repeat buys of it by the wallet are skipped with zero calls for 5 min (1 h if the mint/freeze authority is live). |
 | `trading.minWalletBuySol` [0.2] in settings.json | The wallet's tiny/dust buys are skipped before any filter call. |
