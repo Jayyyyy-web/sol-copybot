@@ -1,0 +1,12 @@
+# secrets - NEVER commit
+.env
+.env.*
+!.env.example
+*.key
+*keypair*.json
+id.json
+
+node_modules/
+dist/
+data/
+*.log
