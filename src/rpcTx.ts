@@ -1,5 +1,5 @@
 import { ParsedTxLike } from "./parser";
-import { rpc } from "./rpcPool";
+import { RpcPool, rpc } from "./rpcPool";
 
 /**
  * Fetch a jsonParsed transaction with a raw JSON-RPC call (one getTransaction = 1 Helius credit).
@@ -26,4 +26,10 @@ export async function fetchParsedTx(rpcUrl: string | undefined, signature: strin
   const j = (await r.json()) as { result?: ParsedTxLike | null; error?: { code: number; message: string } };
   if (j.error) throw new Error(`${j.error.code} ${j.error.message}`);
   return j.result ?? null;
+}
+
+/** Same as fetchParsedTx but through a given pool (the watcher's; lets tests inject one). */
+export async function fetchParsedTxVia(pool: RpcPool, signature: string, commitment: "confirmed" | "finalized" = "confirmed"): Promise<ParsedTxLike | null> {
+  const params = [signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: MAX_TX_VERSION, commitment }];
+  return (await pool.call<ParsedTxLike | null>("getTransaction", params)) ?? null;
 }

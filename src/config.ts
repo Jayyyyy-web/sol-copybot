@@ -80,10 +80,10 @@ const bool = (k: string, d: boolean) => { const v = process.env[k]; return v ===
 /** Credit-saving and failover knobs. Every one has a default, so an old .env keeps working. */
 export const tuning = {
   // reconcile = re-list the wallet's recent signatures to catch anything the websocket missed
-  reconcileMs: num("RECONCILE_MS", num("BACKFILL_MS", 300_000)), // idle: every 5 min
-  reconcileOpenMs: num("RECONCILE_OPEN_MS", 60_000), // while we hold a position copied from that wallet
+  reconcileMs: num("RECONCILE_MS", num("BACKFILL_MS", 30_000)), // every 30 s per wallet (0 = only after gaps)
+  reconcileOpenMs: num("RECONCILE_OPEN_MS", 15_000), // while we hold a position copied from that wallet
   reconcileAfterGap: bool("RECONCILE_AFTER_GAP", true), // right after a websocket reconnect
-  slotPollMs: num("SLOT_POLL_MS", 60_000), // slot-lag stat only; 0 = off (was every 2 s)
+  slotPollMs: num("SLOT_POLL_MS", 30_000), // slot-lag stat only; 0 = off
   prefilterLogs: bool("PREFILTER_LOGS", true), // skip getTransaction for txs whose logs show no swap program
   mintInfoTtlMs: num("MINT_INFO_TTL_MS", 3_600_000),
   holdersTtlMs: num("HOLDERS_TTL_MS", 300_000),
@@ -92,7 +92,7 @@ export const tuning = {
   hardRejectTtlMs: num("HARD_REJECT_TTL_MS", 3_600_000), // ...or this long for mint/freeze authority / blacklist
   cacheMaxMints: num("CACHE_MAX_MINTS", 1000),
   freeAuthorityCheck: bool("FREE_AUTHORITY_CHECK", true), // Jupiter token audit first, RPC only if unknown
-  lazyHolderCheck: bool("LAZY_HOLDER_CHECK", true), // holder check (2 RPC calls) only if every other filter passed
+  lazyHolderCheck: bool("LAZY_HOLDER_CHECK", false), // true = holder check (2 calls) only after every other filter passed (slower, cheaper)
   // failover
   rpcTimeoutMs: num("RPC_TIMEOUT_MS", 10_000),
   rpcCooldownMs: num("RPC_COOLDOWN_MS", 60_000), // first back-off for a failing endpoint (doubles, max 15 min)
@@ -101,6 +101,13 @@ export const tuning = {
   wsPingMs: num("WS_PING_MS", 20_000),
   wsMissThreshold: num("WS_MISS_THRESHOLD", 2), // reconciles in a row that found missed txs -> reconnect websocket
   monthlyCredits: num("HELIUS_MONTHLY_CREDITS", 1_000_000),
+  dailyCreditBudget: num("HELIUS_DAILY_CREDIT_BUDGET", 30_000), // self-throttle above this (0 = off)
+  wsCommitment: (process.env.WS_COMMITMENT || "processed") as "processed" | "confirmed", // processed = notified ~0.5-1 s earlier
+  fetchRetryMs: num("FETCH_RETRY_MS", 200), // getTransaction retry spacing after a notification...
+  fetchFirstDelayMs: num("FETCH_FIRST_DELAY_MS", 400), // with processed: wait this long before the first fetch
+  fetchMaxMs: num("FETCH_MAX_MS", 4000), // ...for at most this long, then the reconcile takes over
+  maxFetchAttempts: num("MAX_FETCH_ATTEMPTS", 3), // per signature, ever (no endless retries)
+  exitPollMs: num("EXIT_POLL_MS", 5000), // price check for open positions (Jupiter, free); 0 = settings.json exits.pollSeconds
 };
 
 export const env = {

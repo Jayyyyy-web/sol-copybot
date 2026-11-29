@@ -1,5 +1,6 @@
 import { Connection, ConnectionConfig } from "@solana/web3.js";
 import { env, redactUrl, tuning } from "./config";
+import { CreditBudget } from "./budget";
 
 /**
  * Helius credit cost per method (https://www.helius.dev/docs/billing/credits, checked 29 Nov 2026).
@@ -86,6 +87,7 @@ export class RpcPool {
   public byMethod: Record<string, number> = {};
   public byEndpoint: Record<string, number> = {};
   public activeWs = "";
+  public budget?: CreditBudget;
   private lastActive = 0;
 
   constructor(urls: string[], private fetchImpl: typeof fetch = fetch, private now: () => number = Date.now, private opts = tuning) {
@@ -112,7 +114,7 @@ export class RpcPool {
   /** Record WS bytes (for the Helius data-streaming estimate). */
   addWsBytes(url: string, n: number) {
     this.wsBytes += n;
-    if (isHelius(url)) { this.wsHeliusBytes += n; this.heliusCredits += n * HELIUS_WS_CREDITS_PER_BYTE; }
+    if (isHelius(url)) { this.wsHeliusBytes += n; this.heliusCredits += n * HELIUS_WS_CREDITS_PER_BYTE; this.budget?.add(n * HELIUS_WS_CREDITS_PER_BYTE); }
   }
 
   private count(url: string, methods: string[]) {
@@ -121,7 +123,7 @@ export class RpcPool {
       this.calls++;
       this.byMethod[m] = (this.byMethod[m] || 0) + 1;
       this.byEndpoint[host] = (this.byEndpoint[host] || 0) + 1;
-      if (isHelius(url)) this.heliusCredits += heliusCost(m);
+      if (isHelius(url)) { this.heliusCredits += heliusCost(m); this.budget?.add(heliusCost(m)); }
     }
   }
 
@@ -217,6 +219,6 @@ export function usageLine(s: UsageSnapshot, monthly = tuning.monthlyCredits): st
 let shared: RpcPool | undefined;
 /** Process-wide pool built from .env (RPC_URL, RPC_URL_BACKUP, ..., public fallback). */
 export function rpc(): RpcPool {
-  if (!shared) shared = new RpcPool(env.rpcUrls);
+  if (!shared) { shared = new RpcPool(env.rpcUrls); shared.budget = new CreditBudget(); }
   return shared;
 }
