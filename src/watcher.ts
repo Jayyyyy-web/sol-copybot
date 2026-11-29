@@ -1,8 +1,9 @@
 import { env, tuning, WalletEntry } from "./config";
 import { parseSwap, SwapEvent } from "./parser";
-import { fetchParsedTx } from "./rpcTx";
+import { fetchParsedTxVia } from "./rpcTx";
 import { RpcPool } from "./rpcPool";
 import { LogsSocket } from "./wsLogs";
+import { CreditBudget, effective } from "./budget";
 
 export interface Detection {
   ev: SwapEvent | null;
@@ -78,6 +79,7 @@ export class WalletWatcher {
   private lastReconcile = new Map<string, number>();
   private forceReconcile = new Set<string>();
   private missStreak = 0;
+  private attempts = new Map<string, number>(); // signature -> fetch rounds so far (capped: no endless retries)
 
   constructor(
     private pool: RpcPool,
@@ -87,7 +89,11 @@ export class WalletWatcher {
     private hasOpenPosition: (wallet: string) => boolean = () => false,
     private t: Tuning = tuning,
     private wsUrls: string[] = env.wsUrls,
+    private budget: CreditBudget | undefined = pool.budget,
   ) {}
+
+  /** Budget-dependent knobs (normal / saver / strict). */
+  eff() { return effective(this.budget?.mode() ?? "normal", this.t); }
 
   private estSlot(): number | undefined {
     if (!this.polledSlot) return undefined;
@@ -95,11 +101,13 @@ export class WalletWatcher {
   }
 
   async start(mode = process.env.WATCH_MODE || "ws") {
-    if (this.t.slotPollMs > 0) {
-      const tick = async () => { try { this.polledSlot = await this.pool.call<number>("getSlot", [{ commitment: "processed" }]); this.polledAt = Date.now(); } catch { /* ignore */ } };
-      await tick();
-      this.timers.push(setInterval(tick, this.t.slotPollMs));
-    }
+    const slotTick = async (force = false) => {
+      const every = this.eff().slotPollMs;
+      if (!force && (every <= 0 || Date.now() - this.polledAt < every)) return;
+      try { this.polledSlot = await this.pool.call<number>("getSlot", [{ commitment: "processed" }]); this.polledAt = Date.now(); } catch { /* ignore */ }
+    };
+    if (this.t.slotPollMs > 0) await slotTick(true);
+    this.timers.push(setInterval(() => void slotTick(), 5000));
     if (mode === "poll") {
       for (const w of this.wallets) { this.startPoll(w); console.log(`[watch] poll ${w.label || ""} ${w.address}`); }
       return;
@@ -109,6 +117,8 @@ export class WalletWatcher {
       if (e.err) return;
       const w = byAddr.get(e.address);
       if (!w) return;
+      // processed notifications often arrive twice (once per fork): ignore repeats
+      if (this.seen.has(e.signature) || this.skipped.has(e.signature) || this.inflight.has(e.signature)) return;
       this.notified.add(e.signature);
       if (this.t.prefilterLogs && !logsMayBeSwap(e.logs)) {
         this.stats.prefiltered++;
@@ -119,7 +129,7 @@ export class WalletWatcher {
     }, (reason) => {
       this.stats.gaps++;
       if (this.t.reconcileAfterGap) { console.log(`[watch] ${reason} — reconciling`); for (const w of this.wallets) this.forceReconcile.add(w.address); }
-    }, this.pool, this.t);
+    }, this.pool, this.t, Date.now, this.t.wsCommitment);
     this.sock.start();
     for (const w of this.wallets) { console.log(`[watch] ws ${w.label || ""} ${w.address}`); this.lastReconcile.set(w.address, Date.now()); }
     this.timers.push(setInterval(() => void this.reconcileTick(), 5000));
@@ -127,8 +137,9 @@ export class WalletWatcher {
 
   private async reconcileTick() {
     const now = Date.now();
+    const e = this.eff();
     for (const w of this.wallets) {
-      const every = this.hasOpenPosition(w.address) ? this.t.reconcileOpenMs : this.t.reconcileMs;
+      const every = this.hasOpenPosition(w.address) ? e.reconcileOpenMs : e.reconcileMs;
       const due = this.forceReconcile.has(w.address) || (every > 0 && now - (this.lastReconcile.get(w.address) || 0) >= every);
       if (!due) continue;
       this.forceReconcile.delete(w.address);
@@ -142,7 +153,9 @@ export class WalletWatcher {
     this.stats.reconciles++;
     try {
       const sigs = await this.pool.call<Array<{ signature: string; err: unknown; blockTime?: number | null }>>("getSignaturesForAddress", [w.address, { limit: 25, commitment: "confirmed" }]);
-      const fetchMissed = this.hasOpenPosition(w.address);
+      // normal budget: fetch everything missed (late buys are logged, missed sells still close positions);
+      // saver/strict: only when we hold a position copied from this wallet
+      const fetchMissed = this.eff().fetchMissed || this.hasOpenPosition(w.address);
       const nowSec = Date.now() / 1000;
       let missed = 0;
       for (const s of sigs.reverse()) {
@@ -157,7 +170,7 @@ export class WalletWatcher {
         if (fetchMissed) { this.stats.backfilled++; void this.handle(w, s.signature, Date.now(), "backfill"); }
         else { this.stats.missedNotFetched++; this.skipped.add(s.signature); }
       }
-      if (missed) console.log(`[reconcile] ${w.label || w.address.slice(0, 6)}: ${missed} tx(s) the websocket missed${fetchMissed ? " — fetching (open position)" : " — not fetched (no open position, too late to copy a buy)"}`);
+      if (missed) console.log(`[reconcile] ${w.label || w.address.slice(0, 6)}: ${missed} tx(s) the websocket missed${fetchMissed ? " — fetching" : " — not fetched (saving credits; no open position)"}`);
       this.missStreak = missed ? this.missStreak + 1 : 0;
       if (this.sock && this.missStreak >= this.t.wsMissThreshold && this.t.wsMissThreshold > 0) {
         this.missStreak = 0;
@@ -183,20 +196,34 @@ export class WalletWatcher {
   }
 
   private async handle(w: WalletEntry, signature: string, notifiedAt: number, via: "ws" | "poll" | "backfill" = "ws") {
-    if (this.seen.has(signature) || this.inflight.has(signature)) return;
+    if (this.seen.has(signature) || this.inflight.has(signature) || this.skipped.has(signature)) return;
+    const round = (this.attempts.get(signature) || 0) + 1;
+    this.attempts.set(signature, round);
+    if (this.attempts.size > 5000) this.attempts.delete(this.attempts.keys().next().value as string);
     this.inflight.add(signature);
     if (via !== "backfill") this.stats.notified++;
     let tx = null;
-    // a "confirmed" notification can arrive a moment before getTransaction can serve it: few, spaced retries
-    for (let i = 0; i < 6 && !tx; i++) {
+    // A "processed" notification arrives before getTransaction (confirmed) can serve the tx, so poll
+    // quickly for a short, bounded time. Nothing here loops forever.
+    const e = this.eff();
+    const deadline = Date.now() + e.fetchMaxMs;
+    // processed notifications come ~0.4-1 s before the RPC can serve the tx: a short first wait saves wasted calls
+    if (via === "ws" && this.t.wsCommitment === "processed" && this.t.fetchFirstDelayMs > 0) await sleep(this.t.fetchFirstDelayMs);
+    for (let i = 0; !tx && i < 40; i++) {
       try {
-        tx = await fetchParsedTx(undefined, signature);
+        tx = await fetchParsedTxVia(this.pool, signature);
       } catch { /* retry */ }
-      if (!tx) await sleep(300 * (i + 1));
+      if (tx || Date.now() + e.fetchRetryMs > deadline) break;
+      await sleep(e.fetchRetryMs);
     }
     const detectedAt = Date.now();
     this.inflight.delete(signature);
-    if (!tx) { this.stats.fetchFailed++; console.warn(`[watch] could not fetch ${signature.slice(0, 12)}… (rate limited?) — reconcile will retry`); return; }
+    if (!tx) {
+      this.stats.fetchFailed++;
+      if (round >= this.t.maxFetchAttempts) { this.skipped.add(signature); console.warn(`[watch] giving up on ${signature.slice(0, 12)}… after ${round} tries (dropped tx or RPC trouble)`); }
+      else console.warn(`[watch] could not fetch ${signature.slice(0, 12)}… yet (try ${round}/${this.t.maxFetchAttempts}) — reconcile will retry`);
+      return;
+    }
     this.seen.add(signature);
     const ev = parseSwap(tx, w.address, this.minQuote);
     const bt = tx.blockTime ? tx.blockTime * 1000 : undefined;

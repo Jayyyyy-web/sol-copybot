@@ -214,3 +214,46 @@ test("ws: dead primary fails over to backup, gap is reported, primary is retried
     good.wss.close(); bad.wss.close(); primary2?.close();
   }
 });
+
+// ---------- daily credit budget ----------
+import { CreditBudget, effective } from "../src/budget";
+import { WalletWatcher } from "../src/watcher";
+
+test("budget: normal → saver on a hot hour or 85% of the day → strict when the day is spent; recovers as credits age out", () => {
+  let now = 0;
+  const b = new CreditBudget(24_000, () => now, false); // 1000/hour share
+  for (let i = 0; i < 60; i++) { b.add(20); now += 60_000; } // 1200 in an hour: fine
+  assert.equal(b.mode(), "normal");
+  b.add(400); // hour = 1580 > 1.5 x 1000
+  assert.equal(b.mode(), "saver");
+  now += 61 * 60_000; // that hour ages out
+  assert.equal(b.mode(), "normal");
+  b.add(24_000);
+  assert.equal(b.mode(), "strict");
+  now += 24 * 3600_000 + 60_000;
+  assert.equal(b.mode(), "normal");
+  assert.equal(new CreditBudget(0, () => 0, false).mode(), "normal"); // 0 = no budget
+});
+
+test("budget: saver/strict slow things down, never speed them up", () => {
+  const t = { ...tuning, reconcileMs: 30_000, reconcileOpenMs: 15_000, slotPollMs: 30_000, lazyHolderCheck: false, fetchRetryMs: 200, fetchMaxMs: 4000 };
+  const n = effective("normal", t), s = effective("saver", t), x = effective("strict", t);
+  assert.equal(n.reconcileMs, 30_000); assert.equal(n.fetchMissed, true); assert.equal(n.lazyHolderCheck, false);
+  assert.equal(s.reconcileMs, 300_000); assert.equal(s.reconcileOpenMs, 60_000); assert.equal(s.lazyHolderCheck, true); assert.equal(s.fetchMissed, false);
+  assert.equal(x.reconcileMs, 0); assert.equal(x.slotPollMs, 0); assert.ok(x.fetchMaxMs <= s.fetchMaxMs);
+});
+
+test("watcher: an unfetchable signature is retried a bounded number of times, then dropped for good", async () => {
+  const log: string[] = [];
+  const pool = new RpcPool(["https://backup.example"], fakeFetch(() => ok(null), log), Date.now, opts);
+  const t = { ...tuning, fetchRetryMs: 10, fetchMaxMs: 50, maxFetchAttempts: 3 };
+  const w = new WalletWatcher(pool, [{ address: "W", label: "w", enabled: true } as never], () => {}, 0, () => false, t, [], undefined);
+  const handle = (w as unknown as { handle: (w: unknown, s: string, at: number, via: string) => Promise<void> }).handle.bind(w);
+  const wallet = { address: "W", label: "w" };
+  for (let i = 0; i < 6; i++) await handle(wallet, "SIG", Date.now(), "backfill");
+  const calls = log.length;
+  assert.ok(calls >= 3 && calls <= 3 * 6, `bounded getTransaction calls, got ${calls}`);
+  await handle(wallet, "SIG", Date.now(), "ws");
+  assert.equal(log.length, calls, "no more calls once given up");
+  assert.equal(w.stats.fetchFailed, 3);
+});

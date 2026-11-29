@@ -1,6 +1,7 @@
 import { env, loadSettings, loadWallets, redactUrl, resolveMode, tuning } from "./config";
 import { TtlLru } from "./cache";
 import { rpc, usageLine } from "./rpcPool";
+import { effective } from "./budget";
 import { SOL_MINT } from "./constants";
 import { Executor, LiveExecutor, PaperExecutor, quoteSolValue } from "./executor";
 import { decideExit, ExitReason, Position } from "./exits";
@@ -27,6 +28,8 @@ async function main() {
   const conn = pool.connection();
   // mint -> recent "failed filters" decision, so repeat buys of a rejected token cost no RPC calls
   const rejected = new TtlLru<string, string>(tuning.cacheMaxMints, tuning.rejectTtlMs);
+  const budgetMode = () => pool.budget?.mode() ?? "normal";
+  const lazyHolders = () => effective(budgetMode()).lazyHolderCheck;
   const exec: Executor = mode === "live" ? new LiveExecutor(conn, settings) : new PaperExecutor(settings);
   const risk = new RiskManager(settings);
   const positions = new Map<string, Position>();
@@ -41,7 +44,7 @@ async function main() {
   console.log(`\n=== sol-copybot | mode: ${mode.toUpperCase()} | wallets: ${wallets.length} ===`);
   console.log(`rpc (in failover order): ${env.rpcUrls.map(redactUrl).join("  →  ")}`);
   console.log(`ws  (in failover order): ${env.wsUrls.map(redactUrl).join("  →  ")}`);
-  console.log(`credit savers: reconcile ${tuning.reconcileMs / 1000}s (${tuning.reconcileOpenMs / 1000}s with open position), slot poll ${tuning.slotPollMs ? tuning.slotPollMs / 1000 + "s" : "off"}, log prefilter ${tuning.prefilterLogs ? "on" : "off"}, lazy holder check ${tuning.lazyHolderCheck ? "on" : "off"}, Jupiter authority check ${tuning.freeAuthorityCheck ? "on" : "off"}\n`);
+  console.log(`budget: ${tuning.dailyCreditBudget ? tuning.dailyCreditBudget + " Helius credits/day (self-throttles above it)" : "off"} | ws ${tuning.wsCommitment} | reconcile ${tuning.reconcileMs / 1000}s (${tuning.reconcileOpenMs / 1000}s with open position) | fetch retry ${tuning.fetchRetryMs}ms for ${tuning.fetchMaxMs / 1000}s | exit checks every ${(tuning.exitPollMs || settings.exits.pollSeconds * 1000) / 1000}s | slot poll ${tuning.slotPollMs ? tuning.slotPollMs / 1000 + "s" : "off"} | log prefilter ${tuning.prefilterLogs ? "on" : "off"} | lazy holder check ${tuning.lazyHolderCheck ? "on" : "off"}\n`);
 
   async function close(p: Position, reason: ExitReason, exitSig?: string) {
     if (!positions.has(p.mint) || pending.has(`sell:${p.mint}`)) return;
@@ -100,11 +103,11 @@ async function main() {
       const t0 = Date.now();
       const [impact, facts] = await Promise.all([
         ourPriceImpactPct(ev.mint, r.sizeSol, settings.live.slippageBps).catch(() => undefined),
-        gatherFacts(conn, ev.mint),
+        gatherFacts(conn, ev.mint, undefined, { holders: !lazyHolders() }),
       ]);
       facts.priceImpactPct = impact;
       let f = evaluateFilters(facts, settings.filters);
-      if (f.pass === false && tuning.lazyHolderCheck && facts.topHolderPct === undefined) {
+      if (f.pass === false && lazyHolders() && facts.topHolderPct === undefined) {
         // only the (missing) holder check failed? then it's worth the 2 RPC calls to find out
         const rest = evaluateFilters(facts, { ...settings.filters, allowUnknownHolders: true });
         if (rest.pass) { await addHolderFacts(conn, facts); f = evaluateFilters(facts, settings.filters); }
@@ -136,16 +139,19 @@ async function main() {
   await watcher.start();
 
   // exit monitor
+  let exitBusy = false; // never let two price-check rounds overlap (no double sells)
   setInterval(async () => {
-    for (const p of [...positions.values()]) {
+    if (exitBusy || positions.size === 0) return;
+    exitBusy = true;
+    try { for (const p of [...positions.values()]) {
       try {
         const v = await quoteSolValue(p.mint, p.tokensRaw);
         p.lastValueSol = v;
         const reason = decideExit(p, v, Date.now(), settings.exits);
         if (reason) await close(p, reason);
       } catch (e) { console.warn(`[monitor] ${p.mint.slice(0, 8)}: ${(e as Error).message}`); }
-    }
-  }, settings.exits.pollSeconds * 1000);
+    } } finally { exitBusy = false; }
+  }, tuning.exitPollMs || settings.exits.pollSeconds * 1000);
 
   // heartbeat
   setInterval(() => {
@@ -159,7 +165,8 @@ async function main() {
   const sessionId = new Date(pool.startedAt).toISOString();
   function logUsage() {
     const u = pool.snapshot();
-    console.log(usageLine(u));
+    const b = pool.budget;
+    console.log(usageLine(u) + (b && b.daily ? ` | budget ${budgetMode()}: ${Math.round(b.usedLast(1440))}/${b.daily} last 24h` : ""));
     logRow("rpc_usage", {
       at: new Date().toISOString(), session: sessionId, uptime_sec: u.uptimeSec, calls: u.calls, helius_credits: u.heliusCredits,
       ws_bytes: u.wsBytes, failovers: u.failovers, active_http: u.activeHttp, active_ws: u.activeWs,
