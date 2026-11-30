@@ -61,3 +61,35 @@ test("handles relayed (version-1 style) txs where the wallet is not the fee paye
   assert.equal(ev.side, "buy");
   assert.ok(Math.abs(ev.quoteAmount - 1.002) < 1e-9);
 });
+
+// ---------- veteran-coin mode: proportional sells + dex skip ----------
+import { walletSellFraction } from "../src/exits";
+import { withDefaults, DEFAULT_SKIP_DEXES, loadSettings } from "../src/config";
+
+test("parser reports the wallet's balance left after a sell (for proportional sells)", () => {
+  const e = parseSwap(jupSell(), WALLET)!;
+  assert.equal(e.tokenAmount, 500_000);
+  assert.equal(e.tokenBalanceAfter, 500_000);
+  assert.equal(walletSellFraction(e.tokenAmount, e.tokenBalanceAfter), 0.5);
+});
+
+test("walletSellFraction: partial, full exit, near-full exit and unknown balance", () => {
+  assert.equal(walletSellFraction(250, 750), 0.25);
+  assert.equal(walletSellFraction(1000, 0), 1);
+  assert.equal(walletSellFraction(970, 30), 1); // >= 95% counts as a full exit
+  assert.equal(walletSellFraction(100, undefined), 1);
+  assert.equal(walletSellFraction(0, 100), 1);
+});
+
+test("settings: skipDexes / proportionalSells default on for older settings files; repo default skips launch curves", () => {
+  const s = withDefaults({ trading: { positionSizeSol: 0.05, maxPositionSizeSol: 0.1, maxOpenPositions: 3, minWalletBuySol: 0, copySells: true } } as never);
+  assert.deepEqual(s.trading.skipDexes, DEFAULT_SKIP_DEXES);
+  assert.equal(s.trading.proportionalSells, true);
+  const off = withDefaults({ trading: { skipDexes: [], proportionalSells: false } } as never);
+  assert.deepEqual(off.trading.skipDexes, []);
+  assert.equal(off.trading.proportionalSells, false);
+  const repo = loadSettings("config/settings.json");
+  assert.ok(repo.trading.skipDexes!.includes("pumpfun") && repo.trading.skipDexes!.includes("raydium-launchlab"));
+  assert.equal(repo.filters.minTokenAgeMinutes, 60);
+  assert.equal(repo.filters.minLiquidityUsd, 10000);
+});

@@ -12,6 +12,16 @@ A **free-tier** Solana memecoin **copy-trade** bot. It watches "smart money" wal
 
 Sniping new launches is a millisecond race won by paid infrastructure: staked RPC, colocated servers, private block-engine bundles. On free tools you lose that race every time. Copy-trading is more forgiving. If a wallet holds a token for 10+ minutes, arriving 1–3 seconds late costs you a little slippage instead of the whole trade.
 
+## Veteran-coin mode (default since Nov 30 2026)
+
+Live paper results and strict replays showed that copying buys of brand-new launch-curve coins loses: being ~1-2 s late costs 5-28% on entry. So by default the bot now:
+
+- **skips buys on launch curves**: `trading.skipDexes` = `["pumpfun", "raydium-launchlab"]` (logged as `[skip] dex pumpfun`). Set it to `[]` to copy everything again.
+- **sells in the same proportions as the wallet**: `trading.proportionalSells` = `true`. If the wallet sells 40% of its bag, the bot sells 40% of its position (logged as `wallet_sold_partial`); a sell of 95% or more, or one where the wallet's remaining balance is unknown, closes the position.
+- repo defaults `filters.minTokenAgeMinutes` = 60 and `filters.minLiquidityUsd` = 10000.
+
+Older settings.json files without these keys get `skipDexes` and `proportionalSells` defaults automatically. This is a paper experiment: in replays on established coins it lost less than first-sell exits, but no wallet was clearly profitable yet.
+
 ## Free setup (≈10 minutes)
 
 1. **Node.js 20+** (22+ also enables the SQLite log): https://nodejs.org

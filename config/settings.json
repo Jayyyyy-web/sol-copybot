@@ -5,7 +5,12 @@
     "maxPositionSizeSol": 0.1,
     "maxOpenPositions": 3,
     "minWalletBuySol": 0.2,
-    "copySells": true
+    "copySells": true,
+    "skipDexes": [
+      "pumpfun",
+      "raydium-launchlab"
+    ],
+    "proportionalSells": true
   },
   "filters": {
     "requireMintAuthorityRevoked": true,
@@ -13,7 +18,7 @@
     "minLiquidityUsd": 10000,
     "maxTopHolderPct": 20,
     "maxTop10HolderPct": 50,
-    "minTokenAgeMinutes": 5,
+    "minTokenAgeMinutes": 60,
     "maxTokenAgeHours": 168,
     "maxPriceImpactPct": 5,
     "allowUnknownLiquidity": false,
