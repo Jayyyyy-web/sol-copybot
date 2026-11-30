@@ -38,6 +38,7 @@ export interface SwapEvent {
   quoteAmount: number; // UI units spent (buy) or received (sell), positive
   pricePerToken: number; // quote per token
   dex: string; // pumpfun / raydium-amm / jupiter / ... / unknown
+  tokenBalanceAfter?: number; // wallet's balance of `mint` after this tx (UI units), for proportional sells
 }
 
 const keyStr = (k: { pubkey: unknown } | string): string => (typeof k === "string" ? k : String(k.pubkey));
@@ -58,6 +59,13 @@ export function tokenDeltas(meta: NonNullable<ParsedTxLike["meta"]>, owner: stri
     if (v.raw !== 0n) res.set(mint, { delta: Number(v.raw) / 10 ** v.decimals, decimals: v.decimals });
   }
   return res;
+}
+
+/** Wallet's total balance of `mint` (UI units) after the tx, from postTokenBalances. */
+export function balanceAfter(meta: NonNullable<ParsedTxLike["meta"]>, owner: string, mint: string): number {
+  let raw = 0n; let dec = 0;
+  for (const b of meta.postTokenBalances || []) if (b.owner === owner && b.mint === mint) { raw += BigInt(b.uiTokenAmount.amount || "0"); dec = b.uiTokenAmount.decimals; }
+  return Number(raw) / 10 ** dec;
 }
 
 export function detectDex(tx: ParsedTxLike): string {
@@ -135,5 +143,6 @@ export function parseSwap(tx: ParsedTxLike, wallet: string, minQuoteAmount = 0):
     quoteAmount,
     pricePerToken: quoteAmount / tokenAmount,
     dex: detectDex(tx),
+    tokenBalanceAfter: balanceAfter(meta, wallet, mint),
   };
 }

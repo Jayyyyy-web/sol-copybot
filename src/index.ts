@@ -4,7 +4,7 @@ import { rpc, usageLine } from "./rpcPool";
 import { effective } from "./budget";
 import { SOL_MINT } from "./constants";
 import { Executor, LiveExecutor, PaperExecutor, quoteSolValue } from "./executor";
-import { decideExit, ExitReason, Position } from "./exits";
+import { decideExit, ExitReason, Position, walletSellFraction } from "./exits";
 import { evaluateFilters } from "./filters";
 import { getPrices, ourPriceImpactPct } from "./jupiter";
 import { RiskManager } from "./risk";
@@ -46,21 +46,27 @@ async function main() {
   console.log(`ws  (in failover order): ${env.wsUrls.map(redactUrl).join("  →  ")}`);
   console.log(`budget: ${tuning.dailyCreditBudget ? tuning.dailyCreditBudget + " Helius credits/day (self-throttles above it)" : "off"} | ws ${tuning.wsCommitment} | reconcile ${tuning.reconcileMs / 1000}s (${tuning.reconcileOpenMs / 1000}s with open position) | fetch retry ${tuning.fetchRetryMs}ms for ${tuning.fetchMaxMs / 1000}s | exit checks every ${(tuning.exitPollMs || settings.exits.pollSeconds * 1000) / 1000}s | slot poll ${tuning.slotPollMs ? tuning.slotPollMs / 1000 + "s" : "off"} | log prefilter ${tuning.prefilterLogs ? "on" : "off"} | lazy holder check ${tuning.lazyHolderCheck ? "on" : "off"}\n`);
 
-  async function close(p: Position, reason: ExitReason, exitSig?: string) {
+  /** Sell `fraction` (0..1] of a position; 1 closes it. Partial sells keep the rest open with its cost scaled down. */
+  async function close(p: Position, reason: ExitReason, exitSig?: string, fraction = 1) {
     if (!positions.has(p.mint) || pending.has(`sell:${p.mint}`)) return;
     pending.add(`sell:${p.mint}`);
     try {
-      const fill = await exec.sell(p.mint, p.tokensRaw);
-      const pnl = fill.solAmount - p.entrySol;
+      const full = fraction >= 1;
+      const tokens = full ? p.tokensRaw : (p.tokensRaw * BigInt(Math.round(fraction * 1_000_000))) / 1_000_000n;
+      if (tokens <= 0n) return;
+      const cost = full ? p.entrySol : p.entrySol * (Number(tokens) / Number(p.tokensRaw));
+      const fill = await exec.sell(p.mint, tokens);
+      const pnl = fill.solAmount - cost;
       risk.onExit(pnl);
-      positions.delete(p.mint);
+      if (full || tokens >= p.tokensRaw) positions.delete(p.mint);
+      else { p.tokensRaw -= tokens; p.entrySol -= cost; }
       logRow("trades", {
         opened_at: new Date(p.openedAt).toISOString(), closed_at: new Date().toISOString(), mode, wallet: p.wallet, mint: p.mint, dex: p.dex,
-        entry_sol: p.entrySol.toFixed(6), tokens: p.tokensRaw.toString(), exit_sol: fill.solAmount.toFixed(6), pnl_sol: pnl.toFixed(6),
-        pnl_pct: ((pnl / p.entrySol) * 100).toFixed(2), exit_reason: reason, entry_sig: p.entrySig, exit_sig: exitSig || fill.signature,
+        entry_sol: cost.toFixed(6), tokens: tokens.toString(), exit_sol: fill.solAmount.toFixed(6), pnl_sol: pnl.toFixed(6),
+        pnl_pct: ((pnl / cost) * 100).toFixed(2), exit_reason: reason, entry_sig: p.entrySig, exit_sig: exitSig || fill.signature,
         hold_sec: Math.round((Date.now() - p.openedAt) / 1000),
       });
-      console.log(`[exit] ${reason} ${p.mint.slice(0, 8)}… pnl ${pnl >= 0 ? "+" : ""}${pnl.toFixed(4)} SOL (${((pnl / p.entrySol) * 100).toFixed(1)}%) | today ${risk.realizedTodaySol.toFixed(4)}`);
+      console.log(`[exit] ${reason}${full ? "" : ` ${(fraction * 100).toFixed(0)}%`} ${p.mint.slice(0, 8)}… pnl ${pnl >= 0 ? "+" : ""}${pnl.toFixed(4)} SOL (${((pnl / cost) * 100).toFixed(1)}%) | today ${risk.realizedTodaySol.toFixed(4)}`);
     } catch (e) {
       console.warn(`[exit] sell failed for ${p.mint}: ${(e as Error).message}`);
     } finally {
@@ -84,11 +90,15 @@ async function main() {
     if (ev.side === "sell") {
       const p = positions.get(ev.mint);
       if (p && settings.exits.followWalletSell && settings.trading.copySells && p.wallet === ev.wallet) {
-        logRow("detections", { ...base, action: "copy_sell" });
-        await close(p, "wallet_sold");
+        const frac = settings.trading.proportionalSells ? walletSellFraction(ev.tokenAmount, ev.tokenBalanceAfter) : 1;
+        logRow("detections", { ...base, action: "copy_sell", reason: frac < 1 ? `wallet sold ${(frac * 100).toFixed(0)}% of its bag` : "full exit" });
+        await close(p, frac < 1 ? "wallet_sold_partial" : "wallet_sold", undefined, frac);
       } else logRow("detections", { ...base, action: "ignored", reason: p ? "sell by other wallet" : "not holding" });
       return;
     }
+
+    const skip = settings.trading.skipDexes || [];
+    if (skip.includes(ev.dex)) { console.log(`[skip] dex ${ev.dex}`); logRow("detections", { ...base, action: "skip", reason: `dex ${ev.dex}` }); return; }
 
     const sizeInSol = ev.quoteMint === SOL_MINT ? ev.quoteAmount : solUsd ? ev.quoteAmount / solUsd : 0;
     if (sizeInSol < settings.trading.minWalletBuySol) { logRow("detections", { ...base, action: "skip", reason: `wallet buy ${sizeInSol.toFixed(3)} SOL < min` }); return; }

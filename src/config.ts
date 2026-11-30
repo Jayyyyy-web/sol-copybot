@@ -11,6 +11,10 @@ export interface Settings {
     maxOpenPositions: number;
     minWalletBuySol: number;
     copySells: boolean;
+    /** Skip wallet buys on these venues (fresh launch curves). Default: pumpfun + raydium-launchlab. */
+    skipDexes?: string[];
+    /** Mirror the wallet's partial sells (sell the same % of the position). Default true. */
+    proportionalSells?: boolean;
   };
   filters: FilterConfig;
   risk: { dailyLossCapSol: number; cooldownSecondsPerMint: number; cooldownSecondsAfterLoss: number };
@@ -43,8 +47,17 @@ function readJson<T>(rel: string): T {
   return JSON.parse(fs.readFileSync(p, "utf8")) as T;
 }
 
+export const DEFAULT_SKIP_DEXES = ["pumpfun", "raydium-launchlab"];
+
 export function loadSettings(file = process.env.SETTINGS_FILE || "config/settings.json"): Settings {
-  return readJson<Settings>(file);
+  return withDefaults(readJson<Settings>(file));
+}
+
+/** Fill in settings added after a user's settings.json was written. */
+export function withDefaults(s: Settings): Settings {
+  s.trading.skipDexes = s.trading.skipDexes ?? [...DEFAULT_SKIP_DEXES];
+  s.trading.proportionalSells = s.trading.proportionalSells ?? true;
+  return s;
 }
 
 export function loadWallets(file = process.env.WALLETS_FILE || "config/wallets.json"): WalletEntry[] {

@@ -11,7 +11,18 @@ export interface Position {
 
 export interface ExitConfig { takeProfitPct: number; stopLossPct: number; timeStopMinutes: number }
 
-export type ExitReason = "take_profit" | "stop_loss" | "time_stop" | "wallet_sold" | "shutdown";
+export type ExitReason = "take_profit" | "stop_loss" | "time_stop" | "wallet_sold" | "wallet_sold_partial" | "shutdown";
+
+/**
+ * Share of its holding the wallet just sold (0..1), so the bot can sell the same share of its position.
+ * 1 = full exit (wallet has (almost) nothing left, or the balance is unknown).
+ */
+export function walletSellFraction(tokensSold: number, balanceAfter: number | undefined, fullExitAt = 0.95): number {
+  if (balanceAfter === undefined || !(tokensSold > 0)) return 1;
+  const before = tokensSold + Math.max(balanceAfter, 0);
+  const f = tokensSold / before;
+  return f >= fullExitAt ? 1 : f;
+}
 
 /** Pure exit rule: TP / SL / time stop based on the current sell-quote value. */
 export function decideExit(p: Position, valueSol: number, now: number, cfg: ExitConfig): ExitReason | null {
